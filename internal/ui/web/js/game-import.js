@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 import { api, request } from './api.js';
 import { h, showError } from './dom.js';
 import { openDialog, toastError } from './ui.js';
-import { S, instance } from './store.js';
+import { instance } from './store.js';
 import { quoted } from './format.js';
 import { importGames } from './actions.js';
 
@@ -14,13 +14,9 @@ function hasSelectedAncestor(path, selected) {
   return false;
 }
 
-function readSelection(key) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(key));
-    if (Array.isArray(saved?.games) && saved.games.every(g =>
-      typeof g?.package === 'string' && Array.isArray(g.data) && g.data.every(path => typeof path === 'string'))) return saved;
-  } catch { /* Storage unavailable or malformed. */ }
-  return null;
+function startButton(start) {
+  return h('button', { type: 'button', class: 'btn btn-secondary',
+    text: t('启动源实例并继续读取'), onclick: () => start(true) });
 }
 
 // Load one level at a time. Expanding a folder never selects it for import.
@@ -35,12 +31,12 @@ function fileTree(source, pkg, rel, selected, signal, checks, refresh) {
   let loaded = false;
   const status = h('div', { class: 'f-hint' });
   tree.append(status);
-  const load = async () => {
+  const load = async (allowStart = false) => {
     if (loaded) return;
     status.textContent = t('正在读取…');
     loaded = true;
     try {
-      const rows = await request('POST', '/api/game-sources/browse', { ...source, package: pkg, path: rel }, { signal });
+      const rows = await request('POST', '/api/game-sources/browse', { ...source, package: pkg, path: rel, running_only: !allowStart }, { signal });
       if (signal.aborted) return;
       status.textContent = rows.length ? '' : t('目录为空');
       for (const item of rows) {
@@ -63,9 +59,13 @@ function fileTree(source, pkg, rel, selected, signal, checks, refresh) {
       }
     } catch (e) {
       if (signal.aborted) return;
-      toastError(e);
       loaded = false;
-      status.replaceChildren(h('button', { type: 'button', class: 'btn btn-secondary btn-sm', text: t('重试'), onclick: load }));
+      if (e.details?.reason === 'source_stopped') {
+        status.replaceChildren(startButton(load));
+        return;
+      }
+      toastError(e);
+      status.replaceChildren(h('button', { type: 'button', class: 'btn btn-secondary btn-sm', text: t('重试'), onclick: () => load() }));
     }
   };
   if (rel) tree.ontoggle = () => tree.open && load();
@@ -73,10 +73,10 @@ function fileTree(source, pkg, rel, selected, signal, checks, refresh) {
 }
 
 export async function openGameImport(i) {
-  let players;
-  try { players = await api.get('/api/game-sources'); } catch (e) { toastError(e); return; }
-  const key = JSON.stringify(['game-import', S.list?.root, i]);
-  const saved = readSelection(key);
+  let players, saved;
+  try {
+    [players, saved] = await Promise.all([api.get('/api/game-sources'), api.get('/api/instances/' + i + '/import-game')]);
+  } catch (e) { toastError(e); return; }
   const previous = saved ? players.findIndex(p => !p.error_code && p.index >= 0 &&
     p.kind === saved.player && p.index === saved.source && p.installation === saved.installation) : -1;
   const source = h('select', { class: 'select', 'aria-label': t('源模拟器实例') },
@@ -106,16 +106,12 @@ export async function openGameImport(i) {
       });
       if (!selected.length) return;
       const selectedSource = origin();
-      try {
-        const games = selected.map(({ package: pkg, data }) => ({ package: pkg, data }));
-        localStorage.setItem(key, JSON.stringify({ ...selectedSource, games }));
-      } catch { /* Storage unavailable. Import still works. */ }
       ctl.close(); importGames(i, selectedSource, selected);
     },
   });
   ctl.onClose.push(() => controller?.abort());
   if (!players.length) list.textContent = t('没有找到 MuMu 或雷电实例');
-  source.onchange = async () => {
+  const browse = async (allowStart) => {
     controller?.abort();
     controller = new AbortController();
     const signal = controller.signal;
@@ -124,7 +120,7 @@ export async function openGameImport(i) {
     list.textContent = t('正在读取源实例的应用…');
     const selectedSource = origin();
     try {
-      const packages = await request('POST', '/api/game-sources/browse', selectedSource, { signal });
+      const packages = await request('POST', '/api/game-sources/browse', { ...selectedSource, running_only: !allowStart }, { signal });
       if (signal.aborted) return;
       list.replaceChildren();
       if (!packages.length) list.textContent = t('没有第三方应用');
@@ -155,13 +151,17 @@ export async function openGameImport(i) {
         input.onchange();
         list.append(h('div', null, h('label', null, input, ' ', pkg), tree, clear));
       }
-    } catch (e) { if (!signal.aborted) { list.replaceChildren(); showError(error, e); } }
+    } catch (e) {
+      if (signal.aborted) return;
+      list.replaceChildren();
+      if (e.details?.reason === 'source_stopped') list.append(startButton(browse));
+      else showError(error, e);
+    }
   };
+  source.onchange = () => browse(true);
   if (previous >= 0) {
     source.value = String(previous);
-    // Browsing can start the emulator. Require a click if it is stopped.
-    if (players[previous].running) await source.onchange();
-    else list.append(h('button', { type: 'button', class: 'btn btn-secondary',
-      text: t('启动源实例并读取应用'), onclick: source.onchange }));
+    if (players[previous].running) await browse(false);
+    else list.append(startButton(browse));
   }
 }

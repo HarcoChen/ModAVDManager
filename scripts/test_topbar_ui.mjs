@@ -106,7 +106,8 @@ test('game import reflects parent selection in loaded and newly opened resource 
     ['files', [{ name: 'Unity', directory: true }, { name: 'save.dat', directory: false }]],
     ['files/Unity', [{ name: 'assets.bin', directory: false }]],
   ]);
-  const localStorage = storage();
+  const requests = [];
+  let stoppedAt;
   const players = [{ kind: 'mumu', index: 2, installation: 'fixture', name: 'Source', running: true }];
   const { mod } = await load('game-import.js', {
     'dom.js': dom,
@@ -116,10 +117,18 @@ test('game import reflects parent selection in loaded and newly opened resource 
     'format.js': { quoted: (_inst, i) => String(i) },
     'actions.js': { importGames: (...args) => imports.push(JSON.parse(JSON.stringify(args))) },
     'api.js': {
-      api: { get: async () => players },
-      request: async (_method, _url, body) => body.path == null ? ['example.game'] : resources.get(body.path),
+      api: { get: async url => {
+        if (url === '/api/game-sources') return players;
+        if (url !== '/api/instances/3/import-game' || !imports.length) return null;
+        return { ...imports[0][1], games: [{ package: 'example.game', data: ['files'] }] };
+      } },
+      request: async (_method, _url, body) => {
+        requests.push(body);
+        if (stoppedAt === (body.package ? 'resources' : 'apps')) throw { details: { reason: 'source_stopped' } };
+        return body.path == null ? ['example.game'] : resources.get(body.path);
+      },
     },
-  }, { AbortController, localStorage });
+  }, { AbortController });
   await mod.openGameImport(3);
   const { body, onSubmit } = r.dialogs[0].options;
   const source = all(body).find(el => el.tagName === 'SELECT');
@@ -167,6 +176,18 @@ test('game import reflects parent selection in loaded and newly opened resource 
   fields.find(el => el.textContent === '清空资源选择').onclick();
   assert.equal(all(restored.body).find(el => el.getAttribute('aria-label') === 'files').checked, false);
   r.dialogs.at(-1).close(); // Cancelling edits preserves the last submitted selection.
+  for (stoppedAt of ['apps', 'resources']) {
+    requests.length = 0;
+    await mod.openGameImport(3);
+    await turns();
+    assert.deepEqual(requests.map(req => req.running_only), stoppedAt === 'apps' ? [true] : [true, true]);
+    const start = all(r.dialogs.at(-1).options.body).find(el => el.tagName === 'BUTTON' && el.textContent === '启动源实例并继续读取');
+    const phase = stoppedAt;
+    stoppedAt = undefined;
+    await start.dispatch('click');
+    assert.equal(requests[phase === 'apps' ? 1 : 2].running_only, false);
+    r.dialogs.at(-1).close();
+  }
   players[1].running = false;
   await mod.openGameImport(3);
   const stopped = r.dialogs.at(-1).options;

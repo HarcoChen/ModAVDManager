@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 import { api, request } from './api.js';
 import { h, showError } from './dom.js';
 import { openDialog, toastError } from './ui.js';
-import { instance } from './store.js';
+import { S, instance } from './store.js';
 import { quoted } from './format.js';
 import { importGames } from './actions.js';
 
@@ -14,51 +14,71 @@ function hasSelectedAncestor(path, selected) {
   return false;
 }
 
+function readSelection(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved?.games) && saved.games.every(g =>
+      typeof g?.package === 'string' && Array.isArray(g.data) && g.data.every(path => typeof path === 'string'))) return saved;
+  } catch { /* Storage unavailable or malformed. */ }
+  return null;
+}
+
 // Load one level at a time. Expanding a folder never selects it for import.
-function fileTree(source, pkg, rel, selected, signal, checks = new Map()) {
-  const summary = h('summary', { text: rel ? rel.split('/').pop() : t('选择 Android/data 资源…') });
-  const tree = h('details', { class: 'game-resource-tree' }, summary);
+function fileTree(source, pkg, rel, selected, signal, checks, refresh) {
+  const summary = h(rel ? 'summary' : 'div', { text: rel ? rel.split('/').pop() : t('选择 Android/data 资源…') });
+  const tree = h(rel ? 'details' : 'div', { class: 'game-resource-tree' }, summary);
   const syncCheck = (path, input) => {
     const inherited = hasSelectedAncestor(path, selected);
     input.checked = inherited || selected.has(path);
     input.disabled = inherited;
   };
   let loaded = false;
-  tree.ontoggle = async () => {
-    if (!tree.open || loaded) return;
+  const status = h('div', { class: 'f-hint' });
+  tree.append(status);
+  const load = async () => {
+    if (loaded) return;
+    status.textContent = t('正在读取…');
     loaded = true;
     try {
       const rows = await request('POST', '/api/game-sources/browse', { ...source, package: pkg, path: rel }, { signal });
       if (signal.aborted) return;
+      status.textContent = rows.length ? '' : t('目录为空');
       for (const item of rows) {
         const path = rel ? rel + '/' + item.name : item.name;
         const input = h('input', { type: 'checkbox', 'aria-label': path });
-        const branch = item.directory ? fileTree(source, pkg, path, selected, signal, checks) : null;
+        const branch = item.directory ? fileTree(source, pkg, path, selected, signal, checks, refresh) : null;
         checks.set(path, input);
         syncCheck(path, input);
         input.onchange = () => {
           if (input.checked) selected.add(path); else selected.delete(path);
+          refresh();
           if (branch) {
             for (const [child, check] of checks) {
               if (child.startsWith(path + '/')) syncCheck(child, check);
             }
           }
         };
-        tree.append(branch ? h('div', { class: 'game-resource-folder' }, input, branch)
+        tree.append(branch ? h('div', { class: 'game-resource-folder' }, input, branch.tree)
           : h('div', null, h('label', null, input, ' ', item.name)));
       }
-      if (!rows.length) tree.append(t('目录为空'));
     } catch (e) {
-      if (!signal.aborted) toastError(e);
-      tree.open = false; loaded = false;
+      if (signal.aborted) return;
+      toastError(e);
+      loaded = false;
+      status.replaceChildren(h('button', { type: 'button', class: 'btn btn-secondary btn-sm', text: t('重试'), onclick: load }));
     }
   };
-  return tree;
+  if (rel) tree.ontoggle = () => tree.open && load();
+  return { tree, load };
 }
 
 export async function openGameImport(i) {
   let players;
   try { players = await api.get('/api/game-sources'); } catch (e) { toastError(e); return; }
+  const key = JSON.stringify(['game-import', S.list?.root, i]);
+  const saved = readSelection(key);
+  const previous = saved ? players.findIndex(p => !p.error_code && p.index >= 0 &&
+    p.kind === saved.player && p.index === saved.source && p.installation === saved.installation) : -1;
   const source = h('select', { class: 'select', 'aria-label': t('源模拟器实例') },
     h('option', { value: '', text: t('选择源模拟器实例') }),
     players.map((p, i) => {
@@ -86,6 +106,10 @@ export async function openGameImport(i) {
       });
       if (!selected.length) return;
       const selectedSource = origin();
+      try {
+        const games = selected.map(({ package: pkg, data }) => ({ package: pkg, data }));
+        localStorage.setItem(key, JSON.stringify({ ...selectedSource, games }));
+      } catch { /* Storage unavailable. Import still works. */ }
       ctl.close(); importGames(i, selectedSource, selected);
     },
   });
@@ -104,14 +128,40 @@ export async function openGameImport(i) {
       if (signal.aborted) return;
       list.replaceChildren();
       if (!packages.length) list.textContent = t('没有第三方应用');
+      const remembered = Number(source.value) === previous ? saved.games : [];
       for (const pkg of packages) {
-        const input = h('input', { type: 'checkbox' }), paths = new Set();
-        const tree = fileTree(selectedSource, pkg, '', paths, signal);
-        tree.hidden = true;
-        input.onchange = () => { tree.hidden = !input.checked; ok.disabled = !games.some(g => g.input.checked); };
+        const prior = remembered.find(g => g.package === pkg);
+        const input = h('input', { type: 'checkbox', checked: !!prior });
+        const paths = new Set(prior?.data);
+        const checks = new Map();
+        const clear = h('button', { type: 'button', class: 'btn btn-secondary btn-sm', text: t('清空资源选择') });
+        const { tree, load } = fileTree(selectedSource, pkg, '', paths, signal, checks, refresh);
+        function refresh() {
+          tree.hidden = !input.checked;
+          clear.hidden = !input.checked || !paths.size;
+          tree.firstChild.textContent = [t('选择 Android/data 资源…'), ...paths].join(' ');
+          ok.disabled = !games.some(g => g.input.checked);
+        }
+        clear.onclick = () => {
+          paths.clear();
+          for (const check of checks.values()) check.checked = check.disabled = false;
+          refresh();
+        };
+        input.onchange = () => {
+          refresh();
+          if (input.checked) load();
+        };
         games.push({ pkg, input, paths });
-        list.append(h('div', null, h('label', null, input, ' ', pkg), tree));
+        input.onchange();
+        list.append(h('div', null, h('label', null, input, ' ', pkg), tree, clear));
       }
     } catch (e) { if (!signal.aborted) { list.replaceChildren(); showError(error, e); } }
   };
+  if (previous >= 0) {
+    source.value = String(previous);
+    // Browsing can start the emulator. Require a click if it is stopped.
+    if (players[previous].running) await source.onchange();
+    else list.append(h('button', { type: 'button', class: 'btn btn-secondary',
+      text: t('启动源实例并读取应用'), onclick: source.onchange }));
+  }
 }

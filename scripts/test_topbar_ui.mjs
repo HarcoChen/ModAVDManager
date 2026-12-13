@@ -106,18 +106,20 @@ test('game import reflects parent selection in loaded and newly opened resource 
     ['files', [{ name: 'Unity', directory: true }, { name: 'save.dat', directory: false }]],
     ['files/Unity', [{ name: 'assets.bin', directory: false }]],
   ]);
+  const localStorage = storage();
+  const players = [{ kind: 'mumu', index: 2, installation: 'fixture', name: 'Source', running: true }];
   const { mod } = await load('game-import.js', {
     'dom.js': dom,
     'ui.js': dialogs(r),
     'i18n.js': { t: text => text },
-    'store.js': { instance: i => ({ index: i }) },
+    'store.js': { S: { list: { root: 'fixture' } }, instance: i => ({ index: i }) },
     'format.js': { quoted: (_inst, i) => String(i) },
     'actions.js': { importGames: (...args) => imports.push(JSON.parse(JSON.stringify(args))) },
     'api.js': {
-      api: { get: async () => [{ kind: 'mumu', index: 2, installation: 'fixture', name: 'Source' }] },
+      api: { get: async () => players },
       request: async (_method, _url, body) => body.path == null ? ['example.game'] : resources.get(body.path),
     },
-  }, { AbortController });
+  }, { AbortController, localStorage });
   await mod.openGameImport(3);
   const { body, onSubmit } = r.dialogs[0].options;
   const source = all(body).find(el => el.tagName === 'SELECT');
@@ -129,7 +131,7 @@ test('game import reflects parent selection in loaded and newly opened resource 
   const select = (input, checked) => { input.checked = checked; input.onchange(); };
   const expand = async tree => { tree.open = true; await tree.ontoggle(); };
   select(game, true);
-  await expand(all(body).find(el => el.tagName === 'DETAILS'));
+  await turns(); // The first level loads without opening a disclosure.
   const parent = check('files');
   const other = check('files-extra');
   select(parent, true);
@@ -152,6 +154,26 @@ test('game import reflects parent selection in loaded and newly opened resource 
   onSubmit();
   assert.deepEqual(imports, [[3, { player: 'mumu', source: 2, installation: 'fixture' },
     [{ package: 'example.game', overwrite: false, data: ['files'] }]]]);
+  players.unshift({ ...players[0], installation: 'another' });
+  await mod.openGameImport(4);
+  assert.equal(all(r.dialogs.at(-1).options.body).find(el => el.tagName === 'SELECT').value, '');
+  await mod.openGameImport(3);
+  const restored = r.dialogs.at(-1).options;
+  const fields = all(restored.body);
+  assert.equal(fields.find(el => el.tagName === 'SELECT').value, '1');
+  assert.equal(restored.actions.ok.disabled, false);
+  await turns();
+  assert.equal(all(restored.body).find(el => el.getAttribute('aria-label') === 'files').checked, true);
+  fields.find(el => el.textContent === '清空资源选择').onclick();
+  assert.equal(all(restored.body).find(el => el.getAttribute('aria-label') === 'files').checked, false);
+  r.dialogs.at(-1).close(); // Cancelling edits preserves the last submitted selection.
+  players[1].running = false;
+  await mod.openGameImport(3);
+  const stopped = r.dialogs.at(-1).options;
+  assert.equal(all(stopped.body).filter(el => el.tagName === 'INPUT').length, 1);
+  await all(stopped.body).find(el => el.tagName === 'BUTTON').dispatch('click');
+  stopped.onSubmit();
+  assert.deepEqual(imports[1], imports[0]);
   assert.deepEqual(r.errors, []);
 });
 
